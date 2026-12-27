@@ -1,0 +1,155 @@
+name: Render Bang Animation Roblox
+
+on:
+  workflow_dispatch:
+    inputs:
+      scene:
+        description: "Scene file inside project/three (e.g. scene.js)"
+        required: true
+        default: "scene.js"
+      total_frames:
+        description: "Total frames to render (60 s at 30 fps = 1800)"
+        required: true
+        default: "1800"
+      chunks:
+        description: "Parallel chunk jobs (max 256; 20 is a good start)"
+        required: true
+        default: "20"
+      out_name:
+        description: "Final MP4 file name"
+        required: true
+        default: "film.mp4"
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - id: plan
+        env:
+          TOTAL: ${{ inputs.total_frames }}
+          CHUNKS: ${{ inputs.chunks }}
+        run: |
+          python3 - <<'PY'
+          import json, os, math
+          total = int(os.environ["TOTAL"])
+          chunks = max(1, min(256, int(os.environ["CHUNKS"])))
+          size = math.ceil(total / chunks)
+          items = []
+          for i in range(chunks):
+              start = i * size + 1
+              end = min(total, (i + 1) * size)
+              if start > end:
+                  break
+              items.append({"index": i, "start": start, "end": end})
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("matrix=" + json.dumps({"include": items}) + "\n")
+          print(f"{len(items)} chunks of ~{size} frames, frames 1-{total}")
+          PY
+
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check tools
+        run: |
+          python3 --version
+          ffmpeg -version | head -1
+          google-chrome --version || chromium --version || chromium-browser --version
+          chmod +x chrome-no-sandbox.sh
+
+      - name: Decode base64 font
+        run: base64 -d project/three/lib/fonts/Bangers-Regular.ttf.b64 > project/three/lib/fonts/Bangers-Regular.ttf
+
+      - name: Render chunk ${{ matrix.index }} (frames ${{ matrix.start }}-${{ matrix.end }})
+        run: |
+          mkdir -p out
+          python3 scripts/render.py project/three \
+            --scene "${{ inputs.scene }}" \
+            --frames "${{ matrix.start }}-${{ matrix.end }}" \
+            --gpu off --encoder cpu \
+            --no-audio --no-captions \
+            --browser "$GITHUB_WORKSPACE/chrome-no-sandbox.sh" \
+            --out "out/chunk-$(printf '%03d' ${{ matrix.index }}).mp4"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.index }}
+          path: out/chunk-*.mp4
+          retention-days: 7
+
+  stitch:
+    needs: render
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: chunk-*
+          path: chunks
+          merge-multiple: true
+
+      - name: Decode base64 soundtrack + font
+        run: |
+          cat project/audio/soundtrack.wav.b64.part-* | base64 -d > project/audio/soundtrack.wav
+          base64 -d project/three/lib/fonts/Bangers-Regular.ttf.b64 > project/three/lib/fonts/Bangers-Regular.ttf
+          ls -lh project/audio/soundtrack.wav project/three/lib/fonts/Bangers-Regular.ttf
+
+      - name: Stitch chunks, burn captions, mux soundtrack, verify
+        env:
+          TOTAL: ${{ inputs.total_frames }}
+          OUT_NAME: ${{ inputs.out_name }}
+        run: |
+          set -euo pipefail
+          ls -lh chunks
+          for f in chunks/chunk-*.mp4; do echo "file '$PWD/$f'"; done | sort > concat.txt
+          cat concat.txt
+
+          VF="fps=30"
+          if [ -f project/captions.json ]; then
+            python3 - <<'PY'
+          import sys
+          sys.path.insert(0, "scripts")
+          import captions
+          ev, style = captions.load_config("project/captions.json")
+          captions.write_ass(ev, "captions.ass", style["font"], style["size"],
+                             style.get("safe", captions.SAFE))
+          print("captions.ass written")
+          PY
+            VF="$VF,subtitles=captions.ass:fontsdir=project/three/lib/fonts"
+          fi
+
+          AUDIO_ARGS=()
+          MAP_ARGS=(-map 0:v)
+          if [ -f project/audio/soundtrack.wav ]; then
+            AUDIO_ARGS=(-i project/audio/soundtrack.wav)
+            MAP_ARGS=(-map 0:v -map 1:a -c:a aac -b:a 192k)
+          fi
+
+          ffmpeg -v error -y -f concat -safe 0 -i concat.txt "${AUDIO_ARGS[@]}" \
+            "${MAP_ARGS[@]}" -vf "$VF" \
+            -c:v libx264 -crf 17 -preset medium -pix_fmt yuv420p -r 30 \
+            -movflags +faststart "$OUT_NAME"
+
+          FRAMES=$(ffprobe -v error -select_streams v:0 -count_frames \
+            -show_entries stream=nb_read_frames -of csv=p=0 "$OUT_NAME")
+          echo "frames: got $FRAMES, expected $TOTAL"
+          ffprobe -v error -show_entries stream=codec_name,width,height,pix_fmt \
+            -show_entries format=duration,size -of default=noprint_wrappers=1 "$OUT_NAME"
+          test "$FRAMES" = "$TOTAL"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: final-film
+          path: ${{ inputs.out_name }}
+          retention-days: 14
